@@ -1,0 +1,14 @@
+{
+  "name": "opengym-vela",
+  "version": "0.1.1",
+  "private": true,
+  "scripts": {
+    "start": "aiot start --watch",
+    "build": "aiot build",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@aiot-toolkit/jsc": "1.0.10",
+    "aiot-toolkit": "2.0.5"
+  }
+}

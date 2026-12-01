@@ -1,0 +1,144 @@
+<script>
+import interconnect from '@system.interconnect'
+import storage from '@system.storage'
+import vibrator from '@system.vibrator'
+import brightness from '@system.brightness'
+import { applySnapshot, changeRest, completeSet, emptyState, restLeft } from './lib/session.js'
+import { snapshotReceiver } from './lib/wire.js'
+
+const KEY = 'opengym.band.v1'
+const receive = snapshotReceiver()
+let state = emptyState()
+let connection = null
+let channelOpen = false
+let lastReply = 0
+let lastPing = 0
+let timer = null
+let screenOn = false
+let visible = false
+let loaded = false
+let error = ''
+let queue = Promise.resolve()
+let render = null
+
+function publish() {
+  const now = Date.now()
+  const keepOn = visible && state.keepAwake && state.rest && !state.rest.paused && restLeft(state, now) > 0
+  if (!!keepOn !== screenOn) {
+    screenOn = !!keepOn
+    brightness.setKeepScreenOn({ keepScreenOn: screenOn })
+  }
+  if (render) render(state, { now, channelOpen, online: channelOpen && now - lastReply < 35000, loaded, error })
+}
+
+function update(fn) {
+  queue = queue.then(() => {
+    if (!loaded) return false
+    const next = fn(state)
+    if (next === state) return false
+    return new Promise(resolve => storage.set({
+      key: KEY,
+      value: JSON.stringify(next),
+      success: () => { state = next; error = ''; publish(); resolve(true) },
+      fail: () => { error = '保存失败，请重试'; publish(); resolve(false) },
+    }))
+  }).catch(err => { console.error('OpenGym state update failed', err); return false })
+  return queue
+}
+
+function ping() {
+  if (!connection || !loaded) return
+  lastPing = Date.now()
+  const events = state.outbox.slice(0, 8)
+  connection.send({
+    data: events.length ? { v: 1, kind: 'events', events } : { v: 1, kind: 'hello' },
+    fail: () => { channelOpen = false; publish() },
+  })
+}
+
+function tryConnect() {
+  if (!connection) return
+  lastPing = Date.now()
+  try {
+    connection.getReadyState({
+      success: ({ status }) => { channelOpen = status === 1; if (channelOpen) ping(); publish() },
+      fail: () => { channelOpen = false; publish() },
+    })
+  } catch (err) { console.error('OpenGym getReadyState failed', err) }
+}
+
+function tick() {
+  const now = Date.now()
+  const rest = state.rest
+  if (rest && rest.endsAt <= now && !rest.notified) {
+    const buzz = state.haptics && now - rest.endsAt < 5000
+    update(current => current.rest === rest ? { ...current, rest: { ...rest, notified: true } } : current)
+      .then(saved => { if (saved && buzz) vibrator.vibrate({ mode: 'long' }) })
+  }
+  const wait = state.outbox.length || now - lastReply >= 35000 ? 4500 : 20000
+  if (visible && now - lastPing >= wait) {
+    if (channelOpen) ping()
+    else tryConnect()
+  }
+  publish()
+}
+
+function startLink() {
+  try {
+    connection = interconnect.instance()
+    connection.onopen = () => { channelOpen = true; ping(); publish() }
+    connection.onclose = connection.onerror = () => { channelOpen = false; lastReply = 0; publish() }
+    connection.onmessage = ({ data }) => {
+      const message = receive(data, state.stamp, Date.now())
+      if (!message || message.snapshot?.v !== 1) return
+      channelOpen = true
+      lastReply = Date.now()
+      const count = state.outbox.length
+      update(current => applySnapshot(current, message.snapshot, message.stamp, message.at)).then(saved => {
+        if (saved && state.outbox.length < count && state.outbox.length) ping()
+      })
+    }
+    tryConnect()
+  } catch (err) { console.error('OpenGym interconnect unavailable', err) }
+}
+
+function start() {
+  loaded = true
+  startLink()
+  timer = setInterval(tick, 500)
+  publish()
+}
+
+export default {
+  onCreate() {
+    storage.get({
+      key: KEY,
+      default: '',
+      success: value => {
+        if (value) {
+          try {
+            const saved = JSON.parse(value)
+            if (saved && saved.device && Array.isArray(saved.outbox)) state = { ...state, ...saved }
+          } catch (err) { console.error('OpenGym saved state could not be read', err) }
+        }
+        start()
+      },
+      fail: () => { error = '读取记录失败，请重开'; publish() },
+    })
+  },
+  onShow() { visible = true; tryConnect(); tick() },
+  onHide() { visible = false; publish() },
+  onDestroy() {
+    visible = false
+    publish()
+    clearInterval(timer)
+    if (connection) connection.onopen = connection.onclose = connection.onerror = connection.onmessage = null
+  },
+  watchSession(listener) { render = listener; publish() },
+  unwatchSession() { render = null },
+  completeGroup(key) { update(current => completeSet(current, key, Date.now())).then(saved => { if (saved && channelOpen) ping() }) },
+  adjustRest(seconds) { update(current => changeRest(current, seconds, Date.now())).then(saved => { if (saved && channelOpen) ping() }) },
+  switchKeepAwake() { update(current => ({ ...current, keepAwake: !current.keepAwake })) },
+  refreshLink() { tryConnect() },
+}
+</script>

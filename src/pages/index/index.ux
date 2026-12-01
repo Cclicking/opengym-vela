@@ -1,0 +1,147 @@
+<template>
+  <div class="page">
+    <div class="status-bar">
+      <text class="connection {{ connectionTone }}" onclick="refresh">{{ connection }}</text>
+      <text class="pending" if="{{ pending }}">{{ pending }}</text>
+    </div>
+    <text class="error" if="{{ error }}">{{ error }}</text>
+
+    <div class="workout" if="{{ active }}">
+      <div class="timer" if="{{ resting }}">
+        <text class="phase">{{ phase }}</text>
+        <text class="clock {{ clockSize }}">{{ clock }}</text>
+        <div class="actions" if="{{ canAdjust }}">
+          <input class="secondary extend" type="button" value="+15 秒" onclick="extend" />
+          <input class="secondary" type="button" value="跳过" onclick="skip" />
+        </div>
+      </div>
+      <text class="phase-note" if="{{ phaseNote }}">{{ phaseNote }}</text>
+      <div class="set-panel {{ panelSpacing }}" if="{{ hasSet }}">
+        <div class="set-meta">
+          <text class="set-label">{{ setLabel }}</text>
+          <text class="progress">{{ progress }}</text>
+        </div>
+        <text class="exercise">{{ exercise }}</text>
+        <text class="target" if="{{ target }}">{{ target }}</text>
+      </div>
+      <div class="complete-message" else>
+        <text class="title">组数已记完</text>
+      </div>
+      <input class="primary" type="button" value="完成本组" onclick="complete" if="{{ canComplete }}" />
+      <input class="awake" type="button" value="{{ awake }}" onclick="keep" if="{{ canAdjust }}" />
+      <text class="help" if="{{ guidance }}">{{ guidance }}</text>
+    </div>
+    <div class="idle" else>
+      <text class="brand">openGym</text>
+      <text class="title">{{ idleTitle }}</text>
+      <text class="help" if="{{ idleHelp }}">{{ idleHelp }}</text>
+      <input class="secondary retry" type="button" value="重试连接" onclick="refresh" if="{{ retry }}" />
+    </div>
+  </div>
+</template>
+
+<script>
+import { currentSet, restLeft, setKey } from '../../lib/session.js'
+
+function countdown(seconds) {
+  const tail = seconds % 60
+  return `${Math.floor(seconds / 60)}:${tail < 10 ? '0' : ''}${tail}`
+}
+
+export default {
+  private: {
+    active: false, connection: '正在读取', connectionTone: '', pending: '', error: '',
+    hasSet: false, setLabel: '', exercise: '', target: '', progress: '', panelSpacing: '',
+    phase: '', phaseNote: '', resting: false, canAdjust: false, canComplete: false,
+    clock: '', clockSize: '', awake: '', guidance: '', key: '',
+    idleTitle: '读取训练', idleHelp: '', retry: false,
+  },
+  onShow() { this.$app.$def.watchSession((state, meta) => this.renderSession(state, meta)) },
+  onHide() { this.$app.$def.unwatchSession() },
+  onDestroy() { this.$app.$def.unwatchSession() },
+  renderSession(state, { now, channelOpen, online, loaded, error }) {
+    const info = currentSet(state)
+    const left = restLeft(state, now)
+    this.active = !!state.active
+    this.connection = !loaded ? '正在读取' : online ? '已连接' : channelOpen ? '同步中' : '离线'
+    this.connectionTone = online ? 'online' : ''
+    this.pending = state.outbox.length ? `待同步 ${state.outbox.length}` : ''
+    this.error = error
+    this.retry = loaded && !online
+    this.idleTitle = !loaded ? '读取训练' : online ? '等待训练' : channelOpen ? '等待同步' : '连接手机'
+    this.idleHelp = !loaded ? '' : online ? '在手机开始训练' : '打开手机上的 OpenGym'
+    if (!state.active) return
+    this.resting = left > 0
+    const paused = !!state.active.pausedAt
+    this.phase = paused ? '训练已暂停' : state.rest?.paused ? '休息已暂停' : '组间休息'
+    this.phaseNote = this.resting ? '' : paused ? '训练已暂停' : state.rest ? '休息结束' : ''
+    this.hasSet = !!info
+    this.panelSpacing = this.resting ? 'next-panel' : ''
+    if (info) {
+      const { entry, values, row, side, si } = info
+      const sideText = side ? (side === 'L' ? ' · 左侧' : ' · 右侧') : ''
+      const weight = values.w > 0 ? `${values.w} ${entry.unit || state.active.unit}` : ''
+      const amount = entry.mode === 'time' && row.sec > 0 ? `${row.sec} 秒` : values.r > 0 ? `${values.r} 次` : ''
+      this.setLabel = this.resting ? '下一组' : row.warmup ? '热身组' : `第 ${si + 1} 组`
+      this.exercise = entry.name
+      this.target = [row.band || weight, amount].filter(Boolean).join(' × ') + sideText
+      this.progress = `完成 ${entry.sets.filter(set => set.done).length}/${entry.sets.length}`
+    }
+    this.clock = countdown(left)
+    this.clockSize = this.clock.length > 5 ? 'long-clock' : ''
+    this.awake = state.keepAwake ? '常亮已开 · 关闭' : '开启休息常亮'
+    this.canAdjust = this.resting && !state.rest.paused && !paused
+    this.canComplete = !!info?.supported && !this.resting && !paused
+    this.guidance = paused ? '在手机继续训练' : !info ? '在手机保存训练' : !info.supported && !this.resting ? '在手机记录本组' : ''
+    this.key = setKey(state, info)
+  },
+  complete() { this.$app.$def.completeGroup(this.key) },
+  extend() { this.$app.$def.adjustRest(15) },
+  skip() { this.$app.$def.adjustRest(0) },
+  keep() { this.$app.$def.switchKeepAwake() },
+  refresh() { this.$app.$def.refreshLink() },
+}
+</script>
+
+<style>
+.page {
+  width: 212px;
+  height: 100%;
+  padding-top: 48px;
+  align-items: center;
+  flex-direction: column;
+  background-color: #0a1013;
+}
+.status-bar { width: 180px; height: 36px; flex-direction: row; justify-content: center; align-items: center; }
+.connection { height: 32px; padding: 0px 13px; border-radius: 16px; font-size: 15px; color: #c0cbd1; background-color: #202c32; }
+.online { color: #b2f3d6; background-color: #163930; }
+.pending { margin-left: 10px; font-size: 15px; color: #ffd594; }
+.error { width: 180px; margin-top: 4px; font-size: 15px; color: #ffc3b5; text-align: center; }
+
+.workout { width: 180px; margin-top: 18px; align-items: center; flex-direction: column; }
+.set-panel { width: 180px; margin-top: 0px; padding: 14px 12px 15px 12px; border-radius: 24px; background-color: #172329; flex-direction: column; }
+.next-panel { margin-top: 17px; }
+.set-meta { width: 156px; justify-content: space-between; align-items: center; flex-direction: row; }
+.set-label { font-size: 16px; font-weight: bold; color: #b2f3d6; }
+.progress { font-size: 15px; color: #bac8cf; }
+.exercise { width: 156px; margin-top: 9px; font-size: 25px; font-weight: bold; line-height: 30px; lines: 2; text-overflow: ellipsis; color: #f6f9fb; }
+.target { width: 156px; margin-top: 6px; font-size: 19px; line-height: 23px; lines: 2; text-overflow: ellipsis; color: #e1e9ed; }
+
+.timer { width: 180px; align-items: center; flex-direction: column; }
+.phase { font-size: 17px; font-weight: bold; color: #b2f3d6; }
+.phase-note { margin-bottom: 10px; font-size: 16px; color: #b2f3d6; }
+.clock { width: 180px; height: 79px; font-size: 65px; font-weight: bold; text-align: center; color: #b2f3d6; }
+.long-clock { font-size: 48px; }
+.actions { flex-direction: row; }
+.secondary { width: 85px; height: 47px; border-radius: 24px; font-size: 17px; font-weight: bold; color: #f6f9fb; background-color: #26343b; }
+.extend { margin-right: 8px; color: #b2f3d6; background-color: #20453a; }
+.awake { width: 154px; height: 41px; margin-top: 8px; border-radius: 20px; font-size: 15px; color: #bfccd2; background-color: #182329; }
+.primary { width: 174px; height: 63px; margin-top: 20px; border-radius: 32px; font-size: 22px; font-weight: bold; color: #0a291e; background-color: #b2f3d6; }
+
+.idle { width: 180px; margin-top: 52px; align-items: center; flex-direction: column; }
+.brand { margin-bottom: 13px; font-size: 18px; font-weight: bold; color: #b2f3d6; }
+.title { font-size: 26px; font-weight: bold; color: #f6f9fb; text-align: center; }
+.complete-message { width: 180px; margin-top: 54px; justify-content: center; }
+.help { width: 168px; margin-top: 10px; font-size: 17px; line-height: 24px; text-align: center; color: #bdcbd1; }
+.retry { width: 138px; margin-top: 19px; }
+</style>
