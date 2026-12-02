@@ -3,142 +3,475 @@ import interconnect from '@system.interconnect'
 import storage from '@system.storage'
 import vibrator from '@system.vibrator'
 import brightness from '@system.brightness'
-import { applySnapshot, changeRest, completeSet, emptyState, restLeft } from './lib/session.js'
+import { repCounter, SAMPLE_GAP_MS } from './lib/rep-counter.js'
+import { adjustSet, applySnapshot, changeRest, completeSet, currentSet, emptyState, repCountTarget, restLeft, restoreState, setDetectedReps, validSnapshot } from './lib/session.js'
 import { snapshotReceiver } from './lib/wire.js'
 
 const KEY = 'opengym.band.v1'
-const receive = snapshotReceiver()
-let state = emptyState()
+const SENSOR_SETTLE_MS = 120
+const SENSOR_START_MS = 1800
+const MAX_COUNT_MS = 180_000
+const receiver = snapshotReceiver()
+let generation = 0
+let state = null
 let connection = null
+let readyRequest = null
 let channelOpen = false
+let linkIssue = ''
 let lastReply = 0
 let lastPing = 0
 let timer = null
+let restTimer = null
 let screenOn = false
 let visible = false
 let loaded = false
 let error = ''
 let queue = Promise.resolve()
-let render = null
+let pendingSnapshot = null
+let savingStamp = 0
+let view = null
+let displayedState = null
+let displayedMinute = null
+let displayedRest = null
+let displayedLinkNote = ''
+let setInfo = null
+let capture = null
+let countNotice = null
+let sensorSubscription = null
+let sensorTimer = null
 
-function publish() {
+function publish(refreshView = true) {
+  if (!state) return
   const now = Date.now()
-  const keepOn = visible && state.keepAwake && state.rest && !state.rest.paused && restLeft(state, now) > 0
+  const left = restLeft(state, now)
+  const stateChanged = displayedState !== state
+  const previousCapture = capture
+  const previousStatus = capture?.status
+  if (visible && view && stateChanged) {
+    setInfo = currentSet(state)
+    displayedState = state
+    if (countNotice && (countNotice.key !== setInfo?.key || countNotice.exerciseId !== setInfo.entry.id)) countNotice = null
+  }
+  const target = visible && view && loaded ? repCountTarget(state, now, setInfo) : null
+  if (capture && capture.status !== 'saving') {
+    if (target?.key !== capture.key || target.exerciseId !== capture.exerciseId) stopCount()
+    else if (capture.status === 'counting') {
+      if (countInterrupted(capture, now)) stopCount('计数中断，请手动确认')
+      else if (now - capture.startedAt >= MAX_COUNT_MS) {
+        if (capture.detector.count) capture.status = 'ready'
+        else stopCount('未检测到次数，请手动确认')
+      }
+    }
+  }
+  if (target && !capture && countNotice?.key !== target.key) {
+    const { key, exerciseId, profile, singleArm } = target
+    capture = { key, exerciseId, singleArm, startedAt: now, detector: repCounter(profile), status: 'counting' }
+  }
+  const keepRestOn = state.keepAwake && state.rest && !state.rest.paused && left > 0
+  const keepOn = visible && (capture?.status === 'counting' || keepRestOn)
   if (!!keepOn !== screenOn) {
     screenOn = !!keepOn
-    brightness.setKeepScreenOn({ keepScreenOn: screenOn })
+    try { brightness.setKeepScreenOn({ keepScreenOn: screenOn }) }
+    catch (err) { console.error('OpenGym could not set screen brightness', err) }
   }
-  if (render) render(state, { now, channelOpen, online: channelOpen && now - lastReply < 35000, loaded, error })
+  if (visible && view) {
+    const linkNote = loaded && (!lastReply || now - lastReply >= 35000)
+      ? linkIssue || (channelOpen ? '等待手机训练数据' : '正在连接手机') : ''
+    const minute = Math.floor(now / 60_000)
+    if (refreshView || stateChanged || minute !== displayedMinute || left !== displayedRest ||
+        linkNote !== displayedLinkNote || capture !== previousCapture || capture?.status !== previousStatus) {
+      displayedMinute = minute
+      displayedRest = left
+      displayedLinkNote = linkNote
+      view.renderSession(state, { now, left, loaded, error, capture, countNotice, linkNote, info: setInfo })
+    }
+  }
+  syncAccelerometer()
+}
+
+function countInterrupted(capture, now) {
+  const lastAt = capture.detector.lastAt
+  return lastAt === null
+    ? now - capture.startedAt > SENSOR_START_MS
+    : now - lastAt > SAMPLE_GAP_MS
+}
+
+function stopCount(message) {
+  const stopped = capture
+  capture = null
+  if (message) countNotice = { key: stopped.key, exerciseId: stopped.exerciseId, message }
+}
+
+function cancelSensorTimer() {
+  if (sensorTimer !== null) clearTimeout(sensorTimer)
+  sensorTimer = null
+}
+
+function releaseAccelerometer() {
+  cancelSensorTimer()
+  const previous = sensorSubscription
+  sensorSubscription = null
+  try { previous?.sensor?.unsubscribeAccelerometer() }
+  catch (err) { console.error('OpenGym could not release accelerometer', err) }
+}
+
+function syncAccelerometer() {
+  const needsSamples = !!(visible && view && capture?.status === 'counting')
+  if (needsSamples === !!sensorSubscription) cancelSensorTimer()
+  else if (sensorTimer === null) {
+    // Apply native sensor changes outside snapshot and sensor callbacks. A new
+    // eligible set can use the same stream with its own freshly calibrated counter.
+    sensorTimer = setTimeout(() => {
+      sensorTimer = null
+      if (needsSamples) subscribeAccelerometer()
+      else releaseAccelerometer()
+    }, SENSOR_SETTLE_MS)
+  }
+}
+
+function subscribeAccelerometer() {
+  const subscription = {}
+  sensorSubscription = subscription
+
+  function fail() {
+    if (sensorSubscription !== subscription || capture?.status !== 'counting') return
+    stopCount('传感器不可用，请手动记录')
+    publish()
+  }
+
+  try {
+    subscription.sensor = require('@system.sensor')
+    subscription.sensor.subscribeAccelerometer({
+      interval: 'ui',
+      callback(sample) {
+        const current = capture
+        if (sensorSubscription !== subscription || current?.status !== 'counting') return
+        const { detector } = current
+        const { count, ready } = detector
+        const at = Date.now()
+        if (countInterrupted(current, at) || !detector.sample(sample, at)) {
+          stopCount('计数中断，请手动确认')
+          publish()
+        } else if (detector.count !== count || detector.ready !== ready) {
+          publish()
+        }
+      },
+      fail,
+    })
+  } catch (err) { fail() }
+}
+
+function useCount(key) {
+  const result = capture
+  const now = Date.now()
+  if (!visible || !view || !result || result.key !== key || result.status === 'saving' || !result.detector.count) return
+  const target = repCountTarget(state, now)
+  if (target?.key !== key || target.exerciseId !== result.exerciseId) return
+  if (result.status === 'counting' && countInterrupted(result, now)) {
+    stopCount('计数中断，请手动确认')
+    publish()
+    return
+  }
+
+  const { count } = result.detector
+  result.status = 'saving'
+  publish()
+  update(current => setDetectedReps(current, result, count, Date.now())).then(saved => {
+    if (capture !== result) return
+    if (saved) stopCount(`已填入 ${count} 次`)
+    else result.status = 'ready'
+    publish()
+  })
 }
 
 function update(fn) {
+  const owner = generation
   queue = queue.then(() => {
-    if (!loaded) return false
+    if (owner !== generation || !loaded) return false
     const next = fn(state)
     if (next === state) return false
     return new Promise(resolve => storage.set({
       key: KEY,
       value: JSON.stringify(next),
-      success: () => { state = next; error = ''; publish(); resolve(true) },
-      fail: () => { error = '保存失败，请重试'; publish(); resolve(false) },
-    }))
+      success: () => resolve(true),
+      fail: () => resolve(false),
+    })).then(saved => {
+      if (owner !== generation) return false
+      if (saved) {
+        const restChanged = next.rest !== state.rest
+        state = next
+        if (restChanged) scheduleRest()
+      }
+      error = saved ? '' : '保存失败，请重试'
+      publish()
+      return saved
+    })
   }).catch(err => { console.error('OpenGym state update failed', err); return false })
   return queue
 }
 
+function scheduleRest(minDelay = 0) {
+  if (restTimer !== null) clearTimeout(restTimer)
+  restTimer = null
+  const rest = state.rest
+  if (!rest || rest.paused || rest.notified || !Number.isFinite(rest.endsAt)) return
+  const owner = generation
+  const delay = Math.min(2_147_483_647, Math.max(minDelay, rest.endsAt - Date.now()))
+  restTimer = setTimeout(() => {
+    if (owner !== generation || state.rest !== rest) return
+    restTimer = null
+    if (rest.endsAt > Date.now()) {
+      scheduleRest()
+      return
+    }
+    let buzz = false
+    update(current => {
+      if (current.rest !== rest) return current
+      buzz = current.haptics && Date.now() - rest.endsAt < 5000
+      return { ...current, rest: { ...rest, notified: true } }
+    }).then(saved => {
+      if (owner !== generation) return
+      if (saved && buzz) vibrator.vibrate({ mode: 'long' })
+      if (!saved && state.rest === rest) scheduleRest(4500)
+    })
+  }, delay)
+}
+
+function linkLost(code, fallback = '手机连接已断开') {
+  readyRequest = null
+  channelOpen = false
+  lastReply = 0
+  if (code === 1001) linkIssue = '未找到配套手机应用'
+  else if (code === 204) linkIssue = '手机连接超时（204）'
+  else if (code && code !== 1006) linkIssue = `${fallback}（${code}）`
+  else linkIssue = linkIssue || fallback
+  publish()
+}
+
+function linkReady(refresh = false) {
+  readyRequest = null
+  const wasOpen = channelOpen
+  channelOpen = true
+  linkIssue = ''
+  if (refresh || !wasOpen || Date.now() - lastPing >= 4500) ping()
+  publish()
+}
+
 function ping() {
   if (!connection || !loaded) return
+  const owner = generation
   lastPing = Date.now()
   const events = state.outbox.slice(0, 8)
-  connection.send({
-    data: events.length ? { v: 1, kind: 'events', events } : { v: 1, kind: 'hello' },
-    fail: () => { channelOpen = false; publish() },
-  })
+  try {
+    connection.send({
+      data: events.length ? { v: 1, kind: 'events', events } : { v: 1, kind: 'hello' },
+      fail: (_data, code) => { if (owner === generation) linkLost(code) },
+    })
+  } catch (err) { linkLost(null, '手环通信发送失败') }
 }
 
 function tryConnect() {
-  if (!connection) return
-  lastPing = Date.now()
+  if (!loaded) return
+  const now = Date.now()
+  if (readyRequest && now - readyRequest.at < 15000) return
+  lastPing = now
+  if (!connection && !startLink()) return
+  const owner = generation
+  const request = { at: now }
+  readyRequest = request
   try {
     connection.getReadyState({
-      success: ({ status }) => { channelOpen = status === 1; if (channelOpen) ping(); publish() },
-      fail: () => { channelOpen = false; publish() },
+      success: ({ status }) => {
+        if (owner !== generation || readyRequest !== request) return
+        if (status === 1) linkReady(true)
+        else linkLost()
+      },
+      fail: (_data, code) => { if (owner === generation && readyRequest === request) linkLost(code) },
     })
-  } catch (err) { console.error('OpenGym getReadyState failed', err) }
+  } catch (err) { linkLost(null, '无法读取手环连接状态') }
+}
+
+function diagnoseLink() {
+  tryConnect()
+  const startedAt = Date.now()
+  if (typeof connection?.diagnosis !== 'function') return
+  const owner = generation
+  function report(status) {
+    if (owner !== generation || !visible || lastReply >= startedAt) return
+    if (status === 0) linkReady()
+    else linkLost(status)
+  }
+  try {
+    connection.diagnosis({ timeout: 4000, success: ({ status }) => report(status), fail: (_data, code) => report(code) })
+  } catch (err) { console.warn('OpenGym connection diagnosis unavailable', err) }
 }
 
 function tick() {
+  if (!visible || !state) return
   const now = Date.now()
-  const rest = state.rest
-  if (rest && rest.endsAt <= now && !rest.notified) {
-    const buzz = state.haptics && now - rest.endsAt < 5000
-    update(current => current.rest === rest ? { ...current, rest: { ...rest, notified: true } } : current)
-      .then(saved => { if (saved && buzz) vibrator.vibrate({ mode: 'long' }) })
-  }
   const wait = state.outbox.length || now - lastReply >= 35000 ? 4500 : 20000
-  if (visible && now - lastPing >= wait) {
+  const lastActivity = state.outbox.length ? lastPing : Math.max(lastPing, lastReply)
+  if (now - lastActivity >= wait) {
     if (channelOpen) ping()
     else tryConnect()
   }
-  publish()
+  publish(false)
+}
+
+function acceptSnapshot(message) {
+  if (pendingSnapshot) {
+    const before = pendingSnapshot.snapshot.acked
+    const after = message.snapshot.acked
+    const acked = new Set(Array.isArray(before) ? before : [])
+    if (Array.isArray(after)) for (const id of after) acked.add(id)
+    // Only persisted events can have reached the phone. Preserve their
+    // acknowledgements when replacing a snapshot that is waiting to be saved.
+    const confirmed = []
+    for (const { id } of state.outbox) if (acked.has(id)) confirmed.push(id)
+    message.snapshot.acked = confirmed
+    pendingSnapshot = message
+    return
+  }
+  pendingSnapshot = message
+  const owner = generation
+  let count = 0
+  let stamp = 0
+  update(current => {
+    const next = pendingSnapshot
+    pendingSnapshot = null
+    savingStamp = stamp = next.stamp
+    count = current.outbox.length
+    return applySnapshot(current, next.snapshot, next.stamp, next.at)
+  }).then(saved => {
+    if (owner !== generation) return
+    if (savingStamp === stamp) savingStamp = 0
+    if (saved && state.outbox.length && state.outbox.length < count) ping()
+  })
 }
 
 function startLink() {
   try {
-    connection = interconnect.instance()
-    connection.onopen = () => { channelOpen = true; ping(); publish() }
-    connection.onclose = connection.onerror = () => { channelOpen = false; lastReply = 0; publish() }
-    connection.onmessage = ({ data }) => {
-      const message = receive(data, state.stamp, Date.now())
-      if (!message || message.snapshot?.v !== 1) return
-      channelOpen = true
-      lastReply = Date.now()
-      const count = state.outbox.length
-      update(current => applySnapshot(current, message.snapshot, message.stamp, message.at)).then(saved => {
-        if (saved && state.outbox.length < count && state.outbox.length) ping()
-      })
+    const owner = generation
+    const link = interconnect.instance()
+    link.onopen = () => { if (owner === generation) linkReady() }
+    link.onclose = link.onerror = result => {
+      if (owner !== generation) return
+      receiver.clear()
+      linkLost(result?.code)
     }
-    tryConnect()
-  } catch (err) { console.error('OpenGym interconnect unavailable', err) }
+    link.onmessage = ({ data }) => {
+      if (owner !== generation) return
+      const stamp = Math.max(state.stamp, savingStamp, pendingSnapshot?.stamp || 0)
+      const message = receiver.receive(data, stamp, Date.now())
+      if (!message || !validSnapshot(message.snapshot)) return
+      readyRequest = null
+      channelOpen = true
+      linkIssue = ''
+      lastReply = Date.now()
+      acceptSnapshot(message)
+    }
+    connection = link
+    return true
+  } catch (err) {
+    linkLost(null, '手环通信未就绪')
+    return false
+  }
 }
 
 function start() {
   loaded = true
-  startLink()
-  timer = setInterval(tick, 500)
+  scheduleRest()
+  tryConnect()
+  publish()
+}
+
+function pauseForeground() {
+  visible = false
+  if (timer !== null) clearInterval(timer)
+  timer = null
+  displayedState = null
+  setInfo = null
+  releaseAccelerometer()
   publish()
 }
 
 export default {
   onCreate() {
-    storage.get({
-      key: KEY,
-      default: '',
-      success: value => {
-        if (value) {
-          try {
-            const saved = JSON.parse(value)
-            if (saved && saved.device && Array.isArray(saved.outbox)) state = { ...state, ...saved }
-          } catch (err) { console.error('OpenGym saved state could not be read', err) }
-        }
-        start()
-      },
-      fail: () => { error = '读取记录失败，请重开'; publish() },
-    })
+    const owner = ++generation
+    state = emptyState()
+    function readFailed() {
+      if (owner !== generation) return
+      error = '读取记录失败，请重开'
+      publish()
+    }
+    // A native write may finish after destruction. Read the new session only
+    // after that write settles so it cannot reopen stale offline records.
+    queue.then(() => {
+      if (owner !== generation) return
+      storage.get({
+        key: KEY,
+        default: '',
+        success: value => {
+          if (owner !== generation) return
+          if (value) {
+            try {
+              state = restoreState(state, JSON.parse(value))
+            } catch (err) { console.error('OpenGym saved state could not be read', err) }
+          }
+          start()
+        },
+        fail: readFailed,
+      })
+    }).catch(readFailed)
   },
-  onShow() { visible = true; tryConnect(); tick() },
-  onHide() { visible = false; publish() },
+  onShow() {
+    visible = true
+    if (timer === null) timer = setInterval(tick, 500)
+    if (restTimer !== null && state.rest?.endsAt <= Date.now()) scheduleRest()
+    tryConnect()
+    tick()
+  },
+  onHide() { pauseForeground() },
   onDestroy() {
-    visible = false
-    publish()
-    clearInterval(timer)
+    generation++
+    view = null
+    pauseForeground()
+    if (restTimer !== null) clearTimeout(restTimer)
+    restTimer = null
+    receiver.clear()
     if (connection) connection.onopen = connection.onclose = connection.onerror = connection.onmessage = null
+    connection = null
+    readyRequest = null
+    pendingSnapshot = null
+    savingStamp = 0
+    capture = null
+    countNotice = null
+    state = null
+    loaded = false
+    channelOpen = false
+    linkIssue = ''
+    lastReply = 0
+    lastPing = 0
+    error = ''
   },
-  watchSession(listener) { render = listener; publish() },
-  unwatchSession() { render = null },
-  completeGroup(key) { update(current => completeSet(current, key, Date.now())).then(saved => { if (saved && channelOpen) ping() }) },
+  watchSession(page) { view = page; publish() },
+  unwatchSession(page) {
+    if (view !== page) return
+    view = null
+    displayedState = null
+    setInfo = null
+    releaseAccelerometer()
+    publish()
+  },
+  retryLink() { diagnoseLink() },
+  adjustGroup(key, field, direction) {
+    if (capture?.status !== 'saving') update(current => adjustSet(current, key, field, direction, Date.now()))
+  },
+  completeGroup(key) {
+    if (capture?.status !== 'saving') update(current => completeSet(current, key, Date.now())).then(saved => { if (saved && channelOpen) ping() })
+  },
+  useCount(key) { useCount(key) },
   adjustRest(seconds) { update(current => changeRest(current, seconds, Date.now())).then(saved => { if (saved && channelOpen) ping() }) },
   switchKeepAwake() { update(current => ({ ...current, keepAwake: !current.keepAwake })) },
-  refreshLink() { tryConnect() },
 }
 </script>
