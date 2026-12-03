@@ -177,7 +177,7 @@ export default {
 .step-reading { width: 90px; flex-direction: column; align-items: center; }
 .step-value { width: 100%; font-size: 29px; line-height: 33px; lines: 1; font-weight: bold; text-align: center; color: #f6f9fb; }
 .step-value-compact { font-size: 23px; }
-.step-unit { width: 100%; font-size: 14px; line-height: 16px; text-align: center; color: #bac8cf; }
+.step-unit { width: 100%; font-size: 14px; line-height: 22px; text-align: center; color: #bac8cf; }
 .count-status { width: 192px; margin-top: 10px; font-size: 18px; line-height: 24px; color: #bdcbd1; text-align: center; }
 
 .timer { width: 100%; align-items: center; flex-direction: column; }

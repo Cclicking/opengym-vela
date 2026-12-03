@@ -16,7 +16,7 @@ npm run build
 
 ## 手机端
 
-Android 配套代码在 [OpenGym fork 的小米手环适配分支](https://github.com/Cclicking/openGym/tree/codex/xiaomi-band-10)，通过 `-Pvela` 生成同包名 APK。真机安装、授权和断线补传的验收步骤见 [手机端联调说明](https://github.com/Cclicking/openGym/blob/codex/xiaomi-band-10/docs/XIAOMI_VELA.md)。
+Android 配套代码在 [OpenGym fork 的小米手环适配分支](https://github.com/Cclicking/opengym-xiaomi/tree/codex/xiaomi-band-10)，通过 `-Pvela` 生成同包名 APK。真机安装、授权和断线补传的验收步骤见 [手机端联调说明](https://github.com/Cclicking/opengym-xiaomi/blob/codex/xiaomi-band-10/docs/XIAOMI_VELA.md)。
 
 ## 许可
 
