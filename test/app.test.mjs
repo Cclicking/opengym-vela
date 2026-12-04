@@ -27,13 +27,14 @@ function runtime(t, initial) {
   const screen = []
   const requests = []
   const reads = []
+  const sent = []
   let subscriptions = 0
   let decodedSnapshots = 0
   let sensor
   let disk = JSON.stringify(initial)
   const link = {
     getReadyState(options) { requests.push(options) },
-    send() {},
+    send({ data }) { sent.push(data) },
   }
   const dependencies = {
     ...counter, ...session, ...wire,
@@ -62,8 +63,8 @@ function runtime(t, initial) {
   const app = definition('../src/app.ux', dependencies)
   const page = definition('../src/pages/index/index.ux', session)
   Object.assign(page, page.private, { $app: { $def: app } })
-  function receive(stamp, workout, acked) {
-    const json = JSON.stringify({ v: 1, now, active: workout, acked })
+  function receive(stamp, workout, acked, recognition) {
+    const json = JSON.stringify({ v: 1, now, active: workout, acked, settings: { recognition } })
     const n = Math.ceil(json.length / 600)
     for (let i = 0; i < n; i++) {
       const part = json.slice(i * 600, (i + 1) * 600)
@@ -76,7 +77,7 @@ function runtime(t, initial) {
     write.success()
     return JSON.parse(disk)
   }
-  return { app, page, link, intervals, buzzes, screen, requests, reads, writes, receive, save,
+  return { app, page, link, intervals, buzzes, screen, requests, reads, sent, writes, receive, save,
     subscriptions: () => subscriptions, sensor: () => sensor, decodedSnapshots: () => decodedSnapshots }
 }
 
@@ -134,6 +135,113 @@ function sampleRep(t, sensor, motion = [0, 0, -1]) {
     phaseStart = phaseEnd
   }
 }
+
+test('the home switch persists the recognition preference and leaves manual recording available', async t => {
+  const initial = session.emptyState()
+  delete initial.autoRecognize
+  const r = runtime(t, initial)
+  r.app.onCreate()
+  r.app.onShow()
+  r.page.onShow()
+  await settle()
+  assert.equal(r.page.autoRecognize, true)
+
+  r.page.toggleAutoRecognize()
+  await settle()
+  r.writes.shift().fail()
+  await settle()
+  assert.equal(r.page.autoRecognize, true)
+
+  r.page.toggleAutoRecognize()
+  await settle()
+  assert.equal(r.save().autoRecognize, false)
+  await settle()
+  assert.equal(r.page.autoRecognize, false)
+
+  r.app.onDestroy()
+  r.app.onCreate()
+  r.app.onShow()
+  r.page.onShow()
+  await settle()
+  assert.equal(r.page.autoRecognize, false)
+  r.receive(1, active)
+  await settle()
+  r.save()
+  await settle()
+  t.mock.timers.tick(sensorSettleMs)
+  assert.equal(r.subscriptions(), 0)
+  assert.deepEqual(r.screen, [])
+  assert.equal(r.page.countLabel, '')
+  assert.equal(r.page.canComplete, true)
+  r.page.adjust('r', 1)
+  await settle()
+  assert.equal(r.save().draft.r, 9)
+  await settle()
+
+  r.receive(2, null)
+  await settle()
+  r.save()
+  await settle()
+  r.page.toggleAutoRecognize()
+  await settle()
+  assert.equal(r.save().autoRecognize, true)
+  await settle()
+  r.receive(3, active)
+  await settle()
+  r.save()
+  await settle()
+  t.mock.timers.tick(sensorSettleMs)
+  assert.equal(r.subscriptions(), 1)
+  r.app.onDestroy()
+})
+
+test('sends a saved switch change and rejects an older phone preference on reconnect', async t => {
+  const r = runtime(t, session.emptyState())
+  r.app.onCreate()
+  r.app.onShow()
+  r.page.onShow()
+  await settle()
+  r.page.toggleAutoRecognize()
+  await settle()
+  r.save()
+  await settle()
+  assert.equal(r.sent.length, 0)
+
+  r.link.onopen()
+  assert.deepEqual(r.sent.at(-1), { v: 1, kind: 'hello', recognition: { enabled: false, at: now } })
+  r.receive(1, active, undefined, { enabled: true, at: now - 1 })
+  await settle()
+  assert.equal(r.save().autoRecognize, false)
+  await settle()
+  assert.equal(r.page.autoRecognize, false)
+
+  r.receive(2, active, undefined, { enabled: true, at: now + 1 })
+  await settle()
+  r.save()
+  await settle()
+  t.mock.timers.tick(sensorSettleMs)
+  assert.equal(r.subscriptions(), 1)
+
+  r.receive(3, active, undefined, { enabled: false, at: now + 1 })
+  await settle()
+  r.save()
+  await settle()
+  t.mock.timers.tick(sensorSettleMs)
+  assert.equal(r.subscriptions(), 0)
+  assert.equal(r.page.countLabel, '')
+  assert.equal(r.page.canComplete, true)
+
+  r.receive(4, null)
+  await settle()
+  r.save()
+  await settle()
+  r.page.toggleAutoRecognize()
+  await settle()
+  r.save()
+  await settle()
+  assert.deepEqual(r.sent.at(-1).recognition, { enabled: true, at: now + 2 * sensorSettleMs })
+  r.app.onDestroy()
+})
 
 test('automatically counts and fills reps only when the result is tapped', async t => {
   const entry = active.entries[0]

@@ -52,6 +52,13 @@
       <text class="brand">openGym</text>
       <text class="title">{{ idleTitle }}</text>
       <text class="help" if="{{ loaded }}">{{ linkNote || '在手机 OpenGym 开始训练' }}</text>
+      <div class="recognition-setting" if="{{ loaded }}" onclick="toggleAutoRecognize"
+        aria-label="{{ autoRecognize ? '自动识别beta，已开启' : '自动识别beta，已关闭' }}">
+        <text class="recognition-label">自动识别beta</text>
+        <div class="recognition-track {{ autoRecognize ? 'recognition-on' : '' }}">
+          <div class="recognition-thumb"></div>
+        </div>
+      </div>
       <input class="count-action" type="button" value="重试连接" onclick="retryLink" if="{{ linkNote }}" />
     </div>
     <div class="awake {{ keepAwake ? 'awake-on' : '' }}" if="{{ active && canAdjust }}"
@@ -82,7 +89,7 @@ export default {
     editWeight: false, editReps: false, weight: '', weightUnit: '', reps: '',
     countResult: '', countLabel: '',
     clock: '', clockSize: '', keepAwake: false, guidance: '', key: '',
-    loaded: false, idleTitle: '读取训练',
+    loaded: false, idleTitle: '读取训练', autoRecognize: true,
   },
   onShow() { this.$app.$def.watchSession(this) },
   onHide() { this.$app.$def.unwatchSession(this) },
@@ -94,6 +101,7 @@ export default {
     this.linkNote = linkNote
     this.loaded = loaded
     this.idleTitle = loaded ? '等待训练' : '读取训练'
+    this.autoRecognize = state.autoRecognize
     if (!state.active) return
     this.resting = left > 0
     const paused = !!state.active.pausedAt
@@ -143,6 +151,7 @@ export default {
   useCount() { this.$app.$def.useCount(this.key) },
   complete() { this.$app.$def.completeGroup(this.key) },
   retryLink() { this.$app.$def.retryLink() },
+  toggleAutoRecognize() { this.$app.$def.toggleAutoRecognize() },
   extend() { this.$app.$def.adjustRest(15) },
   skip() { this.$app.$def.adjustRest(0) },
   keep() { this.$app.$def.switchKeepAwake() },
@@ -197,6 +206,11 @@ export default {
 .idle { width: 196px; margin-top: 48px; align-items: center; flex-direction: column; }
 .brand { margin-bottom: 12px; font-size: 22px; font-weight: bold; color: #a3e635; }
 .title { font-size: 32px; font-weight: bold; color: #f6f9fb; text-align: center; }
+.recognition-setting { width: 192px; height: 50px; margin-top: 14px; padding: 0 10px; border-radius: 25px; flex-shrink: 0; flex-direction: row; justify-content: space-between; align-items: center; background-color: #242424; }
+.recognition-label { font-size: 20px; line-height: 26px; color: #f6f9fb; }
+.recognition-track { width: 42px; height: 24px; padding: 0 3px; border-radius: 12px; flex-direction: row; flex-shrink: 0; justify-content: flex-start; align-items: center; background-color: #565656; }
+.recognition-on { justify-content: flex-end; background-color: #a3e635; }
+.recognition-thumb { width: 18px; height: 18px; border-radius: 9px; background-color: #f6f9fb; }
 .complete-message { width: 100%; margin-top: 48px; justify-content: center; }
 .help { width: 184px; margin-top: 10px; font-size: 21px; line-height: 28px; text-align: center; color: #bdcbd1; }
 </style>

@@ -50,7 +50,7 @@ function publish(refreshView = true) {
   if (visible && view && stateChanged) {
     setInfo = currentSet(state)
     displayedState = state
-    if (countNotice && (countNotice.key !== setInfo?.key || countNotice.exerciseId !== setInfo.entry.id)) countNotice = null
+    if (countNotice && (!state.autoRecognize || countNotice.key !== setInfo?.key || countNotice.exerciseId !== setInfo.entry.id)) countNotice = null
   }
   const target = visible && view && loaded ? repCountTarget(state, now, setInfo) : null
   if (capture && capture.status !== 'saving') {
@@ -262,9 +262,11 @@ function ping() {
   const owner = generation
   lastPing = Date.now()
   const events = state.outbox.slice(0, 8)
+  const data = events.length ? { v: 1, kind: 'events', events } : { v: 1, kind: 'hello' }
+  if (state.autoRecognizeAt > 0) data.recognition = { enabled: state.autoRecognize, at: state.autoRecognizeAt }
   try {
     connection.send({
-      data: events.length ? { v: 1, kind: 'events', events } : { v: 1, kind: 'hello' },
+      data,
       fail: (_data, code) => { if (owner === generation) linkLost(code) },
     })
   } catch (err) { linkLost(null, '手环通信发送失败') }
@@ -473,5 +475,12 @@ export default {
   useCount(key) { useCount(key) },
   adjustRest(seconds) { update(current => changeRest(current, seconds, Date.now())).then(saved => { if (saved && channelOpen) ping() }) },
   switchKeepAwake() { update(current => ({ ...current, keepAwake: !current.keepAwake })) },
+  toggleAutoRecognize() {
+    update(current => ({
+      ...current,
+      autoRecognize: !current.autoRecognize,
+      autoRecognizeAt: Math.max(Date.now() - (current.off || 0), current.autoRecognizeAt + 1),
+    })).then(saved => { if (saved && channelOpen) ping() })
+  },
 }
 </script>

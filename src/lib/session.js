@@ -3,6 +3,7 @@ export function emptyState() {
     device: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`,
     seq: 0, outbox: [], active: null, stamp: 0, off: null,
     cursor: null, draft: null, rest: null, restAt: 0, haptics: true, keepAwake: false,
+    autoRecognize: true, autoRecognizeAt: 0,
   }
 }
 
@@ -51,7 +52,10 @@ function compactSide({ w, r, done }) {
 
 export function restoreState(state, saved) {
   if (!saved?.device || !Array.isArray(saved.outbox)) return state
-  return { ...state, ...saved, active: validActive(saved.active) ? compactActive(saved.active) : null }
+  return {
+    ...state, ...saved, active: validActive(saved.active) ? compactActive(saved.active) : null,
+    autoRecognizeAt: saved.autoRecognizeAt ?? (saved.autoRecognize === false ? 1 : 0),
+  }
 }
 
 // An older phone snapshot cannot undo a set whose event is still in the outbox.
@@ -152,7 +156,7 @@ const COUNT_PROFILES = new Map([
 ])
 
 export function repCountTarget(state, now, target = currentSet(state)) {
-  if (!target?.editReps || state.active?.pausedAt || restLeft(state, now)) return null
+  if (!state.autoRecognize || !target?.editReps || state.active?.pausedAt || restLeft(state, now)) return null
   const exerciseId = target.entry.id
   const profile = COUNT_PROFILES.get(exerciseId)
   const singleArm = SINGLE_ARM_ROWS.has(exerciseId)
@@ -262,6 +266,12 @@ export function applySnapshot(state, snapshot, stamp, receivedAt) {
     ...state, stamp, active: compactActive(active), off, cursor, outbox, rest,
     restAt: same ? Math.max(state.restAt, restAt) : restAt,
     haptics: snapshot.settings?.restHaptics !== false,
+  }
+  const recognition = snapshot.settings?.recognition
+  if (typeof recognition?.enabled === 'boolean' && Number.isSafeInteger(recognition.at) && recognition.at > 0 &&
+      (recognition.at > state.autoRecognizeAt || (recognition.at === state.autoRecognizeAt && state.autoRecognize && !recognition.enabled))) {
+    next.autoRecognize = recognition.enabled
+    next.autoRecognizeAt = recognition.at
   }
   if (next.draft && !currentSet(next)?.draft) next.draft = null
   return next
